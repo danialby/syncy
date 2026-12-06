@@ -12,6 +12,7 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -25,7 +26,7 @@ import kotlin.math.abs
 /**
  * Records 10 seconds of other apps' playback audio (AudioPlaybackCapture),
  * optionally restricted to a single app, and saves it as a WAV file.
- * Reports the peak level so the UI can tell "silent / blocked" from "captured".
+ * Saves a diagnostics string so failures can be understood.
  */
 class CaptureService : Service() {
 
@@ -65,11 +66,17 @@ class CaptureService : Service() {
             var peak = 0
             var path: String? = null
             var error: String? = null
+            val diag = StringBuilder()
+            diag.append("sdk=").append(Build.VERSION.SDK_INT)
+                .append(" device=").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append(" target=").append(pkg ?: "ALL")
             try {
                 val uid = if (pkg != null) packageManager.getApplicationInfo(pkg, 0).uid else -1
+                diag.append(" uid=").append(uid)
                 val mpm = getSystemService(MediaProjectionManager::class.java)
                 val mp: MediaProjection = mpm.getMediaProjection(code, data!!)
                 mp.registerCallback(object : MediaProjection.Callback() {}, Handler(Looper.getMainLooper()))
+                diag.append(" projection=ok")
 
                 val cfgBuilder = AudioPlaybackCaptureConfiguration.Builder(mp)
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -85,19 +92,33 @@ class CaptureService : Service() {
                 val minBuf = AudioRecord.getMinBufferSize(
                     RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT
                 )
+                diag.append(" minBuf=").append(minBuf)
                 val rec = AudioRecord.Builder()
                     .setAudioFormat(format)
                     .setBufferSizeInBytes(minBuf * 4)
                     .setAudioPlaybackCaptureConfig(cfgBuilder.build())
                     .build()
+                diag.append(" recState=").append(rec.state)
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    throw IllegalStateException("AudioRecord not initialized (state=${rec.state})")
+                }
 
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(minBuf)
                 rec.startRecording()
+                diag.append(" recording=").append(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                var reads = 0
+                var errors = 0
+                var lastCode = 0
                 val end = SystemClock.elapsedRealtime() + SECONDS * 1000L
                 while (SystemClock.elapsedRealtime() < end) {
                     val n = rec.read(buf, 0, buf.size)
-                    if (n > 0) {
+                    reads++
+                    lastCode = n
+                    if (n < 0) {
+                        errors++
+                        SystemClock.sleep(50)
+                    } else if (n > 0) {
                         out.write(buf, 0, n)
                         var j = 0
                         while (j + 1 < n) {
@@ -111,6 +132,10 @@ class CaptureService : Service() {
                 rec.stop()
                 rec.release()
                 mp.stop()
+                diag.append(" reads=").append(reads)
+                    .append(" readErrors=").append(errors)
+                    .append(" lastRead=").append(lastCode)
+                    .append(" bytes=").append(out.size())
 
                 val file = File(getExternalFilesDir(null), "capture.wav")
                 writeWav(file, out.toByteArray(), RATE, 2)
@@ -123,6 +148,7 @@ class CaptureService : Service() {
                 .putInt("peak", peak)
                 .putString("path", path)
                 .putString("error", error)
+                .putString("diag", diag.toString())
                 .putLong("ts", System.currentTimeMillis())
                 .apply()
             sendBroadcast(Intent(ACTION_DONE).setPackage(packageName))
