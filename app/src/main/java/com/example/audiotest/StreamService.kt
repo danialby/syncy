@@ -53,6 +53,7 @@ class StreamService : Service() {
     }
 
     @Volatile private var stopRequested = false
+    @Volatile private var syncMs = 0
     private var worker: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -93,6 +94,7 @@ class StreamService : Service() {
         val room = intent.getStringExtra("room") ?: ""
         val token = intent.getStringExtra("token") ?: ""
         val mode = intent.getStringExtra("mode") ?: "opus"
+        syncMs = intent.getIntExtra("sync", 0)
 
         running = true
         stopRequested = false
@@ -199,7 +201,7 @@ class StreamService : Service() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val codecStr = if (pcmMode) "pcm" else if (opus) "opus" else "mp4a.40.2"
                     webSocket.send(
-                        """{"type":"config","codec":"$codecStr","rate":$rate,"channels":$CHANNELS,"frame":$frameSamples}"""
+                        """{"type":"config","codec":"$codecStr","rate":$rate,"channels":$CHANNELS,"frame":$frameSamples,"sync":$syncMs}"""
                     )
                     connected.set(true)
                     slog("websocket open (HTTP ${response.code}), config sent: $codecStr")

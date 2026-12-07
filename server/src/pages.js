@@ -59,6 +59,7 @@ function newWindow() { return { n: 0, bytes: 0, sum: 0, min: 1e9, max: -1e9, gap
 wst = newWindow();
 let offset = 0, bestRtt = Infinity, pingTimer = null, netEma = null;
 let ctx, ws, decoder, cfg, next = 0, seq = 0, started = false, closing = false;
+const tsMap = new Map(); let lateDrops = 0, lastLate = 0;
 
 function setStatus(t){ st.textContent = t; }
 
@@ -100,7 +101,7 @@ function report() {
     ' min=' + (w.n ? Math.round(w.min) : '-') + ' max=' + (w.n ? Math.round(w.max) : '-') + ' ms | max gap=' + Math.round(w.gapMax) +
     ' ms | buf=' + Math.round(lastBuf) + ' ms target=' + Math.round(target * 1000) + ' underruns=' + underruns + ' skips=' + skips +
     ' | decodeQ=' + (decoder ? decoder.decodeQueueSize : '-') + ' | rtt last=' + lastRtt + ' best=' + bestRtt + ' offset=' + Math.round(offset) +
-    ' | outLat=' + Math.round((ctx.outputLatency || 0) * 1000) + ' baseLat=' + Math.round((ctx.baseLatency || 0) * 1000) + ' ctx=' + ctx.state);
+    ' | sync=' + (cfg.sync || 0) + ' lateDrops=' + lateDrops + ' | outLat=' + Math.round((ctx.outputLatency || 0) * 1000) + ' baseLat=' + Math.round((ctx.baseLatency || 0) * 1000) + ' ctx=' + ctx.state);
 }
 
 function sendPing() { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping', c: Date.now() })); }
@@ -130,7 +131,7 @@ function onControl(m) {
 
 function resetDecoder() {
   try { if (decoder && decoder.state !== 'closed') decoder.close(); } catch (_) {}
-  decoder = null; next = 0; seq = 0;
+  decoder = null; next = 0; seq = 0; tsMap.clear();
 }
 
 function onFrame(buf) {
@@ -143,13 +144,15 @@ function onFrame(buf) {
   lastArr = nowP;
   if (bestRtt !== Infinity) { wst.n++; wst.bytes += buf.byteLength; wst.sum += net; wst.min = Math.min(wst.min, net); wst.max = Math.max(wst.max, net); }
   if (net > -1000 && net < 20000) netEma = netEma === null ? net : netEma * 0.95 + net * 0.05;
-  if (cfg.codec === 'pcm') return playPcm(new Int16Array(buf.slice(8)));
+  if (cfg.codec === 'pcm') return playPcm(new Int16Array(buf.slice(8)), ts);
   if (!decoder || decoder.state !== 'configured') return;
   const dur = (cfg.frame || 1024) / cfg.rate * 1e6;
-  decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(seq++ * dur), data: new Uint8Array(buf, 8) }));
+  const tsu = Math.round(seq++ * dur);
+  tsMap.set(tsu, ts); if (tsMap.size > 400) tsMap.delete(tsMap.keys().next().value);
+  decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: tsu, data: new Uint8Array(buf, 8) }));
 }
 
-function playPcm(i16) {
+function playPcm(i16, ts) {
   const ch = cfg.channels, n = i16.length / ch;
   const ab = ctx.createBuffer(ch, n, cfg.rate);
   for (let c = 0; c < ch; c++) {
@@ -157,7 +160,7 @@ function playPcm(i16) {
     for (let k = 0; k < n; k++) f[k] = i16[k * ch + c] / 32768;
     ab.copyToChannel(f, c);
   }
-  schedule(ab);
+  schedule(ab, ts);
 }
 
 function play(data) {
@@ -168,11 +171,32 @@ function play(data) {
     data.copyTo(tmp, { planeIndex: c, format: 'f32-planar' });
     ab.copyToChannel(tmp, c);
   }
+  const tsu = data.timestamp;
   data.close();
-  schedule(ab);
+  schedule(ab, tsMap.get(tsu));
 }
 
-function schedule(ab) {
+function scheduleSync(ab, ts) {
+  if (ts === undefined || bestRtt === Infinity) return;      // need the clock offset first
+  const now = ctx.currentTime;
+  const outLat = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
+  const wait = (ts + cfg.sync - (Date.now() + offset)) / 1000; // seconds until this frame should be heard
+  let t = now + wait - outLat;
+  if (next !== 0 && Math.abs(t - next) < 0.02) t = next;     // keep consecutive frames gapless
+  if (t < now + 0.002) { lateDrops++; lastLate = -wait * 1000; return; } // too late to be in sync
+  const src = ctx.createBufferSource();
+  src.buffer = ab; src.connect(ctx.destination);
+  src.start(t);
+  next = t + ab.duration;
+  lastBuf = (t - now) * 1000;
+  if (++shown % 50 === 0) {
+    setStatus('Listening (synced) - ' + cfg.codec + '\\n' + 'shared delay ' + cfg.sync + ' ms | late frames dropped: ' + lateDrops +
+      '\\n' + 'device output ' + Math.round(outLat * 1000) + ' ms');
+  }
+}
+
+function schedule(ab, ts) {
+  if (cfg && cfg.sync > 0) return scheduleSync(ab, ts);
   const now = ctx.currentTime;
   if (next < now + 0.005) {                            // underrun: rebuffer, a bit more next time
     if (next !== 0) { target = Math.min(MAX_TARGET, target + 0.04); underruns++; }

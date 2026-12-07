@@ -42,6 +42,8 @@ class MainActivity : Activity() {
     private var mode = 0 // 0 = test recording, 1 = self-test, 2 = stream
     private lateinit var serverEdit: EditText
     private lateinit var modeSpinner: Spinner
+    private lateinit var syncSpinner: Spinner
+    private val syncOptions = listOf(0 to "Sync: off (lowest delay, listeners may differ)", 1000 to "Sync: shared delay 1.0 s", 1500 to "Sync: shared delay 1.5 s", 2000 to "Sync: shared delay 2.0 s", 3000 to "Sync: shared delay 3.0 s")
     private val modes = listOf("opus" to "Opus (WebSocket) - low latency", "aac" to "AAC (WebSocket)", "pcm" to "PCM raw (WebSocket) - no codec, high bandwidth")
     private lateinit var streamStatus: TextView
     private lateinit var linkText: TextView
@@ -100,6 +102,11 @@ class MainActivity : Activity() {
             this, android.R.layout.simple_spinner_dropdown_item, modes.map { it.second }
         )
         root.addView(modeSpinner, lp())
+        syncSpinner = Spinner(this)
+        syncSpinner.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item, syncOptions.map { it.second }
+        )
+        root.addView(syncSpinner, lp())
         root.addView(Button(this).apply {
             text = "Start streaming"
             setOnClickListener { onRecordClicked(2) }
@@ -273,6 +280,7 @@ class MainActivity : Activity() {
                 .putExtra("room", room)
                 .putExtra("token", token)
                 .putExtra("mode", modes[modeSpinner.selectedItemPosition].first)
+                .putExtra("sync", syncOptions[syncSpinner.selectedItemPosition].first)
         )
         qrView.visibility = android.view.View.VISIBLE
         qrView.loadUrl("https://$server/qr/$room")
