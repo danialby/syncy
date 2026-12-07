@@ -15,6 +15,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -35,7 +36,6 @@ class StreamService : Service() {
     companion object {
         const val ACTION_STOP = "com.example.audiotest.STOP_STREAM"
         private const val CHANNEL_ID = "stream"
-        private const val RATE = 44100
         private const val CHANNELS = 2
 
         @Volatile var status: String = "Idle"
@@ -82,15 +82,16 @@ class StreamService : Service() {
         val server = intent.getStringExtra("server") ?: ""
         val room = intent.getStringExtra("room") ?: ""
         val token = intent.getStringExtra("token") ?: ""
+        val wantOpus = intent.getBooleanExtra("opus", true)
 
         running = true
         stopRequested = false
         status = "Starting..."
-        worker = Thread { runStream(code, data, pkg, server, room, token) }.also { it.start() }
+        worker = Thread { runStream(code, data, pkg, server, room, token, wantOpus) }.also { it.start() }
         return START_NOT_STICKY
     }
 
-    private fun runStream(code: Int, data: Intent?, pkg: String?, server: String, room: String, token: String) {
+    private fun runStream(code: Int, data: Intent?, pkg: String?, server: String, room: String, token: String, wantOpus: Boolean) {
         var mp: MediaProjection? = null
         var rec: AudioRecord? = null
         var codec: MediaCodec? = null
@@ -113,32 +114,59 @@ class StreamService : Service() {
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             if (uid >= 0) cfg.addMatchingUid(uid)
 
+            // Prefer Opus (20 ms frames, lower latency); fall back to AAC-LC.
+            var opus = false
+            var rate = 44100
+            var frameSamples = 1024
+            if (wantOpus && Build.VERSION.SDK_INT >= 30) {
+                try {
+                    val of = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, 48000, CHANNELS).apply {
+                        setInteger(MediaFormat.KEY_BIT_RATE, 96_000)
+                    }
+                    val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                    c.configure(of, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    c.start()
+                    codec = c
+                    opus = true
+                    rate = 48000
+                    frameSamples = 960
+                } catch (_: Throwable) {
+                    try { codec?.release() } catch (_: Throwable) {}
+                    codec = null
+                }
+            }
+            val frameBytes = frameSamples * CHANNELS * 2
+            if (codec == null) {
+                val mf = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, CHANNELS).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, frameBytes * 4)
+                }
+                val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                c.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                c.start()
+                codec = c
+            }
+            val enc = codec!!
+            val codecName = if (opus) "Opus" else "AAC"
+
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(RATE)
+                .setSampleRate(rate)
                 .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                 .build()
-            val frameBytes = 1024 * CHANNELS * 2 // one AAC frame of PCM
             val minBuf = AudioRecord.getMinBufferSize(
-                RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT
+                rate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT
             )
-            rec = AudioRecord.Builder()
+            val recorder = AudioRecord.Builder()
                 .setAudioFormat(format)
-                .setBufferSizeInBytes(maxOf(minBuf, frameBytes * 4))
+                .setBufferSizeInBytes(maxOf(minBuf, frameBytes * 2))
                 .setAudioPlaybackCaptureConfig(cfg.build())
                 .build()
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec = recorder
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 throw IllegalStateException("AudioRecord not initialized")
             }
-
-            val mf = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, CHANNELS).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, frameBytes * 4)
-            }
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-            codec.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            codec.start()
 
             // Connect to the relay.
             val base = server.trim().removeSuffix("/")
@@ -149,8 +177,9 @@ class StreamService : Service() {
             val wsError = java.util.concurrent.atomic.AtomicReference<String?>(null)
             val socket = client.newWebSocket(Request.Builder().url(wsUrl).build(), object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val codecStr = if (opus) "opus" else "mp4a.40.2"
                     webSocket.send(
-                        """{"type":"config","codec":"mp4a.40.2","rate":$RATE,"channels":$CHANNELS}"""
+                        """{"type":"config","codec":"$codecStr","rate":$rate,"channels":$CHANNELS,"frame":$frameSamples}"""
                     )
                     connected.set(true)
                 }
@@ -165,7 +194,7 @@ class StreamService : Service() {
             })
             ws = socket
 
-            rec.startRecording()
+            recorder.startRecording()
             val pcm = ByteArray(frameBytes)
             val info = MediaCodec.BufferInfo()
             var sent = 0L
@@ -175,30 +204,31 @@ class StreamService : Service() {
             while (!stopRequested) {
                 var got = 0
                 while (got < frameBytes && !stopRequested) {
-                    val n = rec.read(pcm, got, frameBytes - got)
+                    val n = recorder.read(pcm, got, frameBytes - got)
                     if (n < 0) throw IllegalStateException("AudioRecord read error $n")
                     got += n
                 }
                 if (stopRequested) break
 
-                val inIdx = codec.dequeueInputBuffer(20_000)
+                val inIdx = enc.dequeueInputBuffer(20_000)
                 if (inIdx >= 0) {
-                    val ib = codec.getInputBuffer(inIdx)!!
+                    val ib = enc.getInputBuffer(inIdx)!!
                     ib.clear()
                     ib.put(pcm, 0, got)
-                    codec.queueInputBuffer(inIdx, 0, got, System.nanoTime() / 1000, 0)
+                    enc.queueInputBuffer(inIdx, 0, got, System.nanoTime() / 1000, 0)
                 }
 
                 while (true) {
-                    val outIdx = codec.dequeueOutputBuffer(info, 0)
+                    val outIdx = enc.dequeueOutputBuffer(info, 0)
                     if (outIdx < 0) break
                     if (info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        val ob = codec.getOutputBuffer(outIdx)!!
+                        val ob = enc.getOutputBuffer(outIdx)!!
                         ob.position(info.offset)
                         ob.limit(info.offset + info.size)
-                        val frame = ByteArray(info.size + 7)
-                        addAdtsHeader(frame, info.size + 7)
-                        ob.get(frame, 7, info.size)
+                        val hdr = if (opus) 0 else 7
+                        val frame = ByteArray(info.size + hdr)
+                        if (!opus) addAdtsHeader(frame, info.size + 7)
+                        ob.get(frame, hdr, info.size)
                         if (connected.get()) {
                             if (socket.queueSize() > 512 * 1024) {
                                 dropped++ // network too slow: drop instead of growing latency
@@ -208,11 +238,11 @@ class StreamService : Service() {
                             }
                         }
                     }
-                    codec.releaseOutputBuffer(outIdx, false)
+                    enc.releaseOutputBuffer(outIdx, false)
                 }
                 status = when {
                     !connected.get() -> "Connecting to server..."
-                    else -> "Streaming (frames sent: $sent, dropped: $dropped)"
+                    else -> "Streaming $codecName (frames sent: $sent, dropped: $dropped)"
                 }
             }
             status = wsError.get() ?: "Stopped"

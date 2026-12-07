@@ -34,8 +34,9 @@ button{font-size:22px;padding:18px 36px;border-radius:40px;border:0;background:#
 const room = location.pathname.split('/').pop();
 const st = document.getElementById('st');
 const btn = document.getElementById('go');
-const TARGET = 0.25;      // seconds of buffer we aim for
-const MAX_AHEAD = 1.2;    // drop audio if we get this far ahead
+let target = 0.12;        // seconds of buffer we aim for (grows if audio underruns)
+const MIN_TARGET = 0.08, MAX_TARGET = 0.6;
+let shown = 0;
 let ctx, ws, decoder, cfg, next = 0, seq = 0, started = false, closing = false;
 
 function setStatus(t){ st.textContent = t; }
@@ -47,7 +48,7 @@ btn.onclick = async () => {
     return;
   }
   started = true; btn.style.display = 'none';
-  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
   await ctx.resume();
   try { await navigator.wakeLock.request('screen'); } catch (_) {}
   connect();
@@ -83,7 +84,7 @@ function resetDecoder() {
 
 function onFrame(buf) {
   if (!decoder || decoder.state !== 'configured') return;
-  const dur = 1024 / cfg.rate * 1e6;
+  const dur = (cfg.frame || 1024) / cfg.rate * 1e6;
   decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(seq++ * dur), data: buf }));
 }
 
@@ -97,10 +98,14 @@ function play(data) {
   }
   data.close();
   const now = ctx.currentTime;
-  if (next < now + 0.02) next = now + TARGET;          // underrun: rebuffer
-  if (next - now > MAX_AHEAD) return;                  // too far behind: skip
+  if (next < now + 0.005) {                            // underrun: rebuffer, a bit more next time
+    if (next !== 0) target = Math.min(MAX_TARGET, target + 0.04);
+    next = now + target;
+  }
+  if (next - now > target + 0.25) return;              // fell behind: skip audio to catch up
   const src = ctx.createBufferSource();
   src.buffer = ab; src.connect(ctx.destination); src.start(next);
   next += ab.duration;
+  if (++shown % 50 === 0) setStatus('Listening (' + cfg.codec + ', buffer ' + Math.round((next - now) * 1000) + ' ms)');
 }
 </script>`;

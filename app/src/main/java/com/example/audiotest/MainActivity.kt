@@ -41,6 +41,7 @@ class MainActivity : Activity() {
 
     private var mode = 0 // 0 = test recording, 1 = self-test, 2 = stream
     private lateinit var serverEdit: EditText
+    private lateinit var opusBox: android.widget.CheckBox
     private lateinit var streamStatus: TextView
     private lateinit var linkText: TextView
     private lateinit var qrView: WebView
@@ -90,6 +91,11 @@ class MainActivity : Activity() {
         )
         root.addView(spinner, lp())
 
+        opusBox = android.widget.CheckBox(this).apply {
+            text = "Low latency (Opus). Untick if there is no sound."
+            isChecked = true
+        }
+        root.addView(opusBox, lp())
         root.addView(Button(this).apply {
             text = "Start streaming"
             setOnClickListener { onRecordClicked(2) }
@@ -247,6 +253,7 @@ class MainActivity : Activity() {
                 .putExtra("server", server)
                 .putExtra("room", room)
                 .putExtra("token", token)
+                .putExtra("opus", opusBox.isChecked)
         )
         qrView.visibility = android.view.View.VISIBLE
         qrView.loadUrl("https://$server/qr/$room")
