@@ -45,11 +45,14 @@ class MainActivity : Activity() {
     private val modes = listOf("opus" to "Opus (WebSocket) - low latency", "aac" to "AAC (WebSocket)", "pcm" to "PCM raw (WebSocket) - no codec, high bandwidth")
     private lateinit var streamStatus: TextView
     private lateinit var linkText: TextView
+    private lateinit var logView: TextView
     private lateinit var qrView: WebView
     private val ui = Handler(Looper.getMainLooper())
     private val poll = object : Runnable {
         override fun run() {
             streamStatus.text = "Stream: " + StreamService.status
+            val lines = StreamService.slogText().trimEnd().split('\n')
+            logView.text = lines.takeLast(25).joinToString("\n")
             ui.postDelayed(this, 1000)
         }
     }
@@ -120,6 +123,21 @@ class MainActivity : Activity() {
         ).apply { topMargin = pad / 2 })
         linkText = TextView(this).apply { setTextIsSelectable(true) }
         root.addView(linkText, lp())
+
+        root.addView(Button(this).apply {
+            text = "Copy stream log"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("syncy log", StreamService.slogText()))
+                streamStatus.text = "Stream log copied (" + StreamService.slogText().length + " chars)."
+            }
+        }, lp())
+        logView = TextView(this).apply {
+            textSize = 9f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        root.addView(logView, lp())
 
         root.addView(TextView(this).apply {
             text = "\n--- Capture test ---\nA) SELF-TEST: the app plays a beep and records itself.\n" +

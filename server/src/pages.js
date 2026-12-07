@@ -30,6 +30,8 @@ button{font-size:22px;padding:18px 36px;border-radius:40px;border:0;background:#
 <h2>Syncy</h2>
 <button id="go">Start listening</button>
 <div id="st"></div>
+<button id="cp" style="display:none;font-size:14px;padding:8px 18px;margin-top:12px">Copy log</button>
+<textarea id="lg" readonly style="display:none;width:100%;max-width:640px;height:200px;margin-top:10px;font:10px monospace;background:#000;color:#9f9"></textarea>
 <script>
 const room = location.pathname.split('/').pop();
 const st = document.getElementById('st');
@@ -37,6 +39,20 @@ const btn = document.getElementById('go');
 let target = 0.12;        // seconds of buffer we aim for (grows if audio underruns)
 const MIN_TARGET = 0.08, MAX_TARGET = 0.6;
 let shown = 0;
+const lgEl = document.getElementById('lg'), cpBtn = document.getElementById('cp');
+const logLines = [], t0 = performance.now();
+function L(m) {
+  logLines.push(((performance.now() - t0) / 1000).toFixed(1) + 's ' + m);
+  if (logLines.length > 400) logLines.shift();
+  lgEl.value = logLines.join('\\n'); lgEl.scrollTop = lgEl.scrollHeight;
+}
+cpBtn.onclick = async () => {
+  try { await navigator.clipboard.writeText(logLines.join('\\n')); cpBtn.textContent = 'Copied!'; }
+  catch (_) { lgEl.style.display = 'block'; lgEl.select(); cpBtn.textContent = 'Select and copy manually'; }
+};
+let lastRtt = -1, wst = null, underruns = 0, skips = 0, lastBuf = 0, lastArr = 0;
+function newWindow() { return { n: 0, bytes: 0, sum: 0, min: 1e9, max: -1e9, gapMax: 0 }; }
+wst = newWindow();
 let offset = 0, bestRtt = Infinity, pingTimer = null, netEma = null;
 let ctx, ws, decoder, cfg, next = 0, seq = 0, started = false, closing = false;
 
@@ -48,9 +64,12 @@ btn.onclick = async () => {
     setStatus('This browser cannot decode the stream. Use an up-to-date Chrome, Edge or Safari.');
     return;
   }
-  started = true; btn.style.display = 'none';
+  started = true; btn.style.display = 'none'; lgEl.style.display = 'block'; cpBtn.style.display = 'inline-block';
+  L('ua ' + navigator.userAgent);
   ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
   await ctx.resume();
+  L('audioContext state=' + ctx.state + ' sampleRate=' + ctx.sampleRate + ' baseLatency=' + ctx.baseLatency + ' outputLatency=' + ctx.outputLatency);
+  setInterval(report, 1000);
   try { await navigator.wakeLock.request('screen'); } catch (_) {}
   connect();
 };
@@ -59,20 +78,33 @@ function connect() {
   setStatus('Connecting...');
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/' + room + '?role=listen');
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { bestRtt = Infinity; sendPing(); clearInterval(pingTimer); pingTimer = setInterval(sendPing, 2000); };
+  ws.onopen = () => { L('websocket open'); bestRtt = Infinity; sendPing(); clearInterval(pingTimer); pingTimer = setInterval(sendPing, 2000); };
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') return onControl(JSON.parse(ev.data));
     onFrame(ev.data);
   };
-  ws.onclose = () => { if (!closing) { setStatus('Reconnecting...'); setTimeout(connect, 2000); } };
+  ws.onclose = (e) => { L('websocket closed code=' + e.code); if (!closing) { setStatus('Reconnecting...'); setTimeout(connect, 2000); } };
+}
+
+function report() {
+  if (!cfg) return;
+  const w = st; wst = newWindow();
+  L('rx n=' + w.n + ' (' + Math.round(w.bytes * 8 / 1000) + ' kbit) net avg=' + (w.n ? Math.round(w.sum / w.n) : '-') +
+    ' min=' + (w.n ? Math.round(w.min) : '-') + ' max=' + (w.n ? Math.round(w.max) : '-') + ' ms | max gap=' + Math.round(w.gapMax) +
+    ' ms | buf=' + Math.round(lastBuf) + ' ms target=' + Math.round(target * 1000) + ' underruns=' + underruns + ' skips=' + skips +
+    ' | decodeQ=' + (decoder ? decoder.decodeQueueSize : '-') + ' | rtt last=' + lastRtt + ' best=' + bestRtt + ' offset=' + Math.round(offset) +
+    ' | outLat=' + Math.round((ctx.outputLatency || 0) * 1000) + ' baseLat=' + Math.round((ctx.baseLatency || 0) * 1000) + ' ctx=' + ctx.state);
 }
 
 function sendPing() { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping', c: Date.now() })); }
 
 function onControl(m) {
+  if (m.type !== 'pong') L('control ' + JSON.stringify(m));
   if (m.type === 'pong') {
     const now = Date.now(), rtt = now - m.c;
-    if (rtt <= bestRtt + 20) { if (rtt < bestRtt) bestRtt = rtt; offset = m.s - (m.c + rtt / 2); }
+    let used = false;
+    if (rtt <= bestRtt + 20) { if (rtt < bestRtt) bestRtt = rtt; offset = m.s - (m.c + rtt / 2); used = true; }
+    lastRtt = rtt; L('pong rtt=' + rtt + ' ms (best ' + bestRtt + ') offset=' + Math.round(offset) + ' ms used=' + used);
     return;
   }
   if (m.type === 'waiting') setStatus('Waiting for the host to start...');
@@ -98,6 +130,10 @@ function onFrame(buf) {
   const dv = new DataView(buf);
   const ts = Number(dv.getBigInt64(0));                // host capture time, in server-clock ms
   const net = Date.now() + offset - ts;                // capture -> arrival at this device
+  const nowP = performance.now();
+  if (lastArr) wst.gapMax = Math.max(wst.gapMax, nowP - lastArr);
+  lastArr = nowP;
+  if (bestRtt !== Infinity) { wst.n++; wst.bytes += buf.byteLength; wst.sum += net; wst.min = Math.min(wst.min, net); wst.max = Math.max(wst.max, net); }
   if (net > -1000 && net < 20000) netEma = netEma === null ? net : netEma * 0.95 + net * 0.05;
   if (cfg.codec === 'pcm') return playPcm(new Int16Array(buf.slice(8)));
   if (!decoder || decoder.state !== 'configured') return;
@@ -131,13 +167,14 @@ function play(data) {
 function schedule(ab) {
   const now = ctx.currentTime;
   if (next < now + 0.005) {                            // underrun: rebuffer, a bit more next time
-    if (next !== 0) target = Math.min(MAX_TARGET, target + 0.04);
+    if (next !== 0) { target = Math.min(MAX_TARGET, target + 0.04); underruns++; }
     next = now + target;
   }
-  if (next - now > target + 0.25) return;              // fell behind: skip audio to catch up
+  if (next - now > target + 0.25) { skips++; return; } // fell behind: skip audio to catch up
   const src = ctx.createBufferSource();
   src.buffer = ab; src.connect(ctx.destination); src.start(next);
   next += ab.duration;
+  lastBuf = (next - now) * 1000;
   if (++shown % 50 === 0) {
     const buf = Math.round((next - now) * 1000), nt = netEma === null ? null : Math.round(netEma);
     const out = Math.round(((ctx.outputLatency || 0) + (ctx.baseLatency || 0)) * 1000);

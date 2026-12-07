@@ -38,6 +38,16 @@ class StreamService : Service() {
         private const val CHANNEL_ID = "stream"
         private const val CHANNELS = 2
 
+        private val logBuf = StringBuilder()
+        private var logStart = 0L
+        @Synchronized fun slogClear() { logBuf.setLength(0); logStart = System.currentTimeMillis() }
+        @Synchronized fun slog(m: String) {
+            val t = (System.currentTimeMillis() - logStart) / 1000.0
+            logBuf.append(String.format("%.1fs ", t)).append(m).append('\n')
+            if (logBuf.length > 40000) logBuf.delete(0, logBuf.length - 30000)
+        }
+        @Synchronized fun slogText(): String = logBuf.toString()
+
         @Volatile var status: String = "Idle"
         @Volatile var running: Boolean = false
     }
@@ -181,6 +191,7 @@ class StreamService : Service() {
             val wsError = java.util.concurrent.atomic.AtomicReference<String?>(null)
             val clockOffset = java.util.concurrent.atomic.AtomicLong(0) // serverTime - localTime
             val bestRtt = java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE)
+            val lastRtt = java.util.concurrent.atomic.AtomicLong(-1)
             val socket = client.newWebSocket(Request.Builder().url(wsUrl).build(), object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val codecStr = if (pcmMode) "pcm" else if (opus) "opus" else "mp4a.40.2"
@@ -188,6 +199,7 @@ class StreamService : Service() {
                         """{"type":"config","codec":"$codecStr","rate":$rate,"channels":$CHANNELS,"frame":$frameSamples}"""
                     )
                     connected.set(true)
+                    slog("websocket open (HTTP ${response.code}), config sent: $codecStr")
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     try {
@@ -197,10 +209,14 @@ class StreamService : Service() {
                             val c = j.getLong("c")
                             val sv = j.getLong("s")
                             val rtt = now - c
+                            var used = false
                             if (rtt <= bestRtt.get() + 20) {
                                 if (rtt < bestRtt.get()) bestRtt.set(rtt)
                                 clockOffset.set(sv - (c + rtt / 2))
+                                used = true
                             }
+                            lastRtt.set(rtt)
+                            slog("pong rtt=$rtt ms (best ${bestRtt.get()}) offset=${clockOffset.get()} ms used=$used")
                         }
                     } catch (_: Throwable) {}
                 }
@@ -215,12 +231,17 @@ class StreamService : Service() {
             })
             ws = socket
 
+            slogClear()
+            slog("start codec=$codecName rate=$rate frame=$frameSamples samples (${frameSamples * 1000 / rate} ms) " +
+                "device=${Build.MANUFACTURER} ${Build.MODEL} sdk=${Build.VERSION.SDK_INT} target=${pkg ?: "ALL"} " +
+                "recBufFrames=${recorder.bufferSizeInFrames} server=$server")
             recorder.startRecording()
             val pcm = ByteArray(frameBytes)
             val info = MediaCodec.BufferInfo()
             var sent = 0L
             var dropped = 0L
             var lastPing = 0L
+            var bytesOut = 0L
             status = "Connecting to server..."
 
             fun sendFrame(ts: Long, payload: ByteArray, off: Int, len: Int) {
@@ -231,16 +252,37 @@ class StreamService : Service() {
                 System.arraycopy(payload, off, out, 8, len)
                 socket.send(out.toByteString())
                 sent++
+                bytesOut += out.size
             }
+
+            val audioTs = android.media.AudioTimestamp()
+            var framesRead = 0L
+            var wStart = System.currentTimeMillis()
+            var nRead = 0
+            var waitSum = 0L
+            var waitMax = 0L
+            var waitMin = Long.MAX_VALUE
+            var encOut = 0
+            var sentAtWin = 0L
+            var bytesAtWin = 0L
+            var droppedAtWin = 0L
 
             while (!stopRequested) {
                 var got = 0
+                val r0 = System.nanoTime()
                 while (got < frameBytes && !stopRequested) {
                     val n = recorder.read(pcm, got, frameBytes - got)
                     if (n < 0) throw IllegalStateException("AudioRecord read error $n")
                     got += n
                 }
                 if (stopRequested) break
+                val waitMs = (System.nanoTime() - r0) / 1_000_000
+                framesRead += frameSamples
+                nRead++
+                waitSum += waitMs
+                if (waitMs > waitMax) waitMax = waitMs
+                if (waitMs < waitMin) waitMin = waitMs
+
                 val nowLocal = System.currentTimeMillis()
                 val ts = nowLocal + clockOffset.get()
                 if (connected.get() && nowLocal - lastPing > 2000) {
@@ -250,6 +292,7 @@ class StreamService : Service() {
 
                 if (enc == null) {
                     sendFrame(ts, pcm, 0, got)
+                    encOut++
                 } else {
                     val inIdx = enc.dequeueInputBuffer(20_000)
                     if (inIdx >= 0) {
@@ -270,17 +313,38 @@ class StreamService : Service() {
                             if (!opus) addAdtsHeader(frame, info.size + 7)
                             ob.get(frame, hdr, info.size)
                             sendFrame(ts, frame, 0, frame.size)
+                            encOut++
                         }
                         enc.releaseOutputBuffer(outIdx, false)
                     }
                 }
+
+                if (nowLocal - wStart >= 1000) {
+                    // How far behind real time are we reading the capture buffer?
+                    var backlog = "n/a"
+                    if (recorder.getTimestamp(audioTs, android.media.AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                        val est = audioTs.framePosition + (System.nanoTime() - audioTs.nanoTime) * rate / 1_000_000_000L
+                        backlog = "${(est - framesRead) * 1000 / rate} ms"
+                    }
+                    slog("read n=$nRead wait avg=${waitSum / maxOf(nRead, 1)} min=$waitMin max=$waitMax ms | " +
+                        "capture backlog=$backlog | enc out=$encOut | sent=${sent - sentAtWin} " +
+                        "(${(bytesOut - bytesAtWin) * 8 / 1000} kbit) dropped=${dropped - droppedAtWin} " +
+                        "sockQueue=${socket.queueSize()} B | rtt last=${lastRtt.get()} best=" +
+                        (if (bestRtt.get() == Long.MAX_VALUE) "?" else "${bestRtt.get()}") +
+                        " offset=${clockOffset.get()} ms")
+                    wStart = nowLocal; nRead = 0; waitSum = 0; waitMax = 0; waitMin = Long.MAX_VALUE
+                    encOut = 0; sentAtWin = sent; bytesAtWin = bytesOut; droppedAtWin = dropped
+                }
+
                 status = if (!connected.get()) "Connecting to server..."
                 else "Streaming $codecName (frames sent: $sent, dropped: $dropped, server RTT: " +
                     (if (bestRtt.get() == Long.MAX_VALUE) "?" else "${bestRtt.get()} ms") + ")"
             }
+            slog("stopped: ${wsError.get() ?: "by user"}")
             status = wsError.get() ?: "Stopped"
         } catch (t: Throwable) {
             status = "ERROR: " + t.javaClass.simpleName + ": " + (t.message ?: "")
+            slog(status)
         } finally {
             try { ws?.close(1000, "bye") } catch (_: Throwable) {}
             try { rec?.stop() } catch (_: Throwable) {}
