@@ -176,14 +176,22 @@ function play(data) {
   schedule(ab, tsMap.get(tsu));
 }
 
+let outEma = null;
 function scheduleSync(ab, ts) {
   if (ts === undefined || bestRtt === Infinity) return;      // need the clock offset first
   const now = ctx.currentTime;
-  const outLat = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
+  const ol = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
+  outEma = outEma === null ? ol : outEma * 0.98 + ol * 0.02;  // outputLatency jitters: smooth it
   const wait = (ts + cfg.sync - (Date.now() + offset)) / 1000; // seconds until this frame should be heard
-  let t = now + wait - outLat;
-  if (next !== 0 && Math.abs(t - next) < 0.02) t = next;     // keep consecutive frames gapless
-  if (t < now + 0.002) { lateDrops++; lastLate = -wait * 1000; return; } // too late to be in sync
+  const want = now + wait - outEma;
+  let t = want;
+  if (next !== 0) {
+    const err = want - next;                                  // how far playback has drifted from the shared clock
+    if (Math.abs(err) < 0.08) {                               // small drift: stay gapless, nudge back slowly
+      t = next + Math.max(-0.0005, Math.min(0.0005, err * 0.02));
+    }
+  }
+  if (t < now + 0.002) { lateDrops++; lastLate = -wait * 1000; next = 0; return; } // too late to be in sync
   const src = ctx.createBufferSource();
   src.buffer = ab; src.connect(ctx.destination);
   src.start(t);
@@ -191,7 +199,7 @@ function scheduleSync(ab, ts) {
   lastBuf = (t - now) * 1000;
   if (++shown % 50 === 0) {
     setStatus('Listening (synced) - ' + cfg.codec + '\\n' + 'shared delay ' + cfg.sync + ' ms | late frames dropped: ' + lateDrops +
-      '\\n' + 'device output ' + Math.round(outLat * 1000) + ' ms');
+      '\\n' + 'device output ' + Math.round(outEma * 1000) + ' ms');
   }
 }
 
