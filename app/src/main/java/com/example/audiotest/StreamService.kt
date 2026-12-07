@@ -192,7 +192,10 @@ class StreamService : Service() {
             val clockOffset = java.util.concurrent.atomic.AtomicLong(0) // serverTime - localTime
             val bestRtt = java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE)
             val lastRtt = java.util.concurrent.atomic.AtomicLong(-1)
-            val socket = client.newWebSocket(Request.Builder().url(wsUrl).build(), object : WebSocketListener() {
+            val cur = java.util.concurrent.atomic.AtomicReference<WebSocket?>(null)
+            val needReconnect = java.util.concurrent.atomic.AtomicBoolean(false)
+            val reconnectAt = java.util.concurrent.atomic.AtomicLong(0)
+            val listenerImpl = object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val codecStr = if (pcmMode) "pcm" else if (opus) "opus" else "mp4a.40.2"
                     webSocket.send(
@@ -220,16 +223,43 @@ class StreamService : Service() {
                         }
                     } catch (_: Throwable) {}
                 }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    wsError.set("Server connection failed: ${t.message} ${response?.code ?: ""}")
-                    stopRequested = true
+                    if (webSocket !== cur.get()) return
+                    connected.set(false)
+                    val http = response?.code
+                    slog("connection failed: ${t.javaClass.simpleName} ${t.message} http=$http")
+                    if (http == 400 || http == 403) {
+                        wsError.set("Server refused the connection (HTTP $http)")
+                        stopRequested = true
+                    } else {
+                        needReconnect.set(true)
+                        reconnectAt.set(System.currentTimeMillis() + 1500)
+                    }
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    wsError.set("Server closed the connection ($code $reason)")
-                    stopRequested = true
+                    if (webSocket !== cur.get()) return
+                    connected.set(false)
+                    slog("connection closed code=$code reason=$reason")
+                    if (code == 4000) {
+                        wsError.set("Another phone took over this room")
+                        stopRequested = true
+                    } else if (!stopRequested) {
+                        needReconnect.set(true)
+                        reconnectAt.set(System.currentTimeMillis() + 1500)
+                    }
                 }
-            })
-            ws = socket
+            }
+            fun connect() {
+                connected.set(false)
+                bestRtt.set(Long.MAX_VALUE)
+                val sk = client.newWebSocket(Request.Builder().url(wsUrl).build(), listenerImpl)
+                cur.set(sk)
+                ws = sk
+            }
+            connect()
 
             slogClear()
             slog("start codec=$codecName rate=$rate frame=$frameSamples samples (${frameSamples * 1000 / rate} ms) " +
@@ -246,11 +276,11 @@ class StreamService : Service() {
 
             fun sendFrame(ts: Long, payload: ByteArray, off: Int, len: Int) {
                 if (!connected.get()) return
-                if (socket.queueSize() > 512 * 1024) { dropped++; return }
+                if (cur.get()!!.queueSize() > 512 * 1024) { dropped++; return }
                 val out = ByteArray(8 + len)
                 for (i in 0 until 8) out[i] = (ts shr (56 - 8 * i)).toByte()
                 System.arraycopy(payload, off, out, 8, len)
-                socket.send(out.toByteString())
+                cur.get()!!.send(out.toByteString())
                 sent++
                 bytesOut += out.size
             }
@@ -268,6 +298,11 @@ class StreamService : Service() {
             var droppedAtWin = 0L
 
             while (!stopRequested) {
+                if (needReconnect.get() && System.currentTimeMillis() >= reconnectAt.get()) {
+                    needReconnect.set(false)
+                    slog("reconnecting...")
+                    connect()
+                }
                 var got = 0
                 val r0 = System.nanoTime()
                 while (got < frameBytes && !stopRequested) {
@@ -287,7 +322,7 @@ class StreamService : Service() {
                 val ts = nowLocal + clockOffset.get()
                 if (connected.get() && nowLocal - lastPing > 2000) {
                     lastPing = nowLocal
-                    socket.send("""{"type":"ping","c":$nowLocal}""")
+                    cur.get()!!.send("""{"type":"ping","c":$nowLocal}""")
                 }
 
                 if (enc == null) {
@@ -329,14 +364,14 @@ class StreamService : Service() {
                     slog("read n=$nRead wait avg=${waitSum / maxOf(nRead, 1)} min=$waitMin max=$waitMax ms | " +
                         "capture backlog=$backlog | enc out=$encOut | sent=${sent - sentAtWin} " +
                         "(${(bytesOut - bytesAtWin) * 8 / 1000} kbit) dropped=${dropped - droppedAtWin} " +
-                        "sockQueue=${socket.queueSize()} B | rtt last=${lastRtt.get()} best=" +
+                        "sockQueue=${cur.get()!!.queueSize()} B | rtt last=${lastRtt.get()} best=" +
                         (if (bestRtt.get() == Long.MAX_VALUE) "?" else "${bestRtt.get()}") +
                         " offset=${clockOffset.get()} ms")
                     wStart = nowLocal; nRead = 0; waitSum = 0; waitMax = 0; waitMin = Long.MAX_VALUE
                     encOut = 0; sentAtWin = sent; bytesAtWin = bytesOut; droppedAtWin = dropped
                 }
 
-                status = if (!connected.get()) "Connecting to server..."
+                status = if (!connected.get()) (if (needReconnect.get()) "Reconnecting to server..." else "Connecting to server...")
                 else "Streaming $codecName (frames sent: $sent, dropped: $dropped, server RTT: " +
                     (if (bestRtt.get() == Long.MAX_VALUE) "?" else "${bestRtt.get()} ms") + ")"
             }
