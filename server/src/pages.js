@@ -28,6 +28,9 @@ button{font-size:22px;padding:18px 36px;border-radius:40px;border:0;background:#
 #st{margin-top:24px;color:#aaa;min-height:2em;white-space:pre-line}
 </style>
 <h2>Syncy</h2>
+<select id="hint" style="font-size:16px;padding:8px;margin-bottom:16px">
+<option value="interactive">Audio: interactive</option><option value="0">Audio: lowest latency</option>
+<option value="balanced">Audio: balanced</option><option value="playback">Audio: playback</option></select><br>
 <button id="go">Start listening</button>
 <div id="st"></div>
 <button id="cp" style="display:none;font-size:14px;padding:8px 18px;margin-top:12px">Copy log</button>
@@ -36,8 +39,8 @@ button{font-size:22px;padding:18px 36px;border-radius:40px;border:0;background:#
 const room = location.pathname.split('/').pop();
 const st = document.getElementById('st');
 const btn = document.getElementById('go');
-let target = 0.12;        // seconds of buffer we aim for (grows if audio underruns)
-const MIN_TARGET = 0.08, MAX_TARGET = 0.6;
+let target = 0.10;        // seconds of buffer we aim for (grows if audio underruns)
+const MIN_TARGET = 0.06, MAX_TARGET = 0.6;
 let shown = 0;
 const lgEl = document.getElementById('lg'), cpBtn = document.getElementById('cp');
 const logLines = [], t0 = performance.now();
@@ -66,7 +69,10 @@ btn.onclick = async () => {
   }
   started = true; btn.style.display = 'none'; lgEl.style.display = 'block'; cpBtn.style.display = 'inline-block';
   L('ua ' + navigator.userAgent);
-  ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  const hv = document.getElementById('hint').value;
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: hv === '0' ? 0 : hv });
+  document.getElementById('hint').style.display = 'none';
+  L('latencyHint=' + hv);
   await ctx.resume();
   L('audioContext state=' + ctx.state + ' sampleRate=' + ctx.sampleRate + ' baseLatency=' + ctx.baseLatency + ' outputLatency=' + ctx.outputLatency);
   setInterval(report, 1000);
@@ -88,7 +94,7 @@ function connect() {
 
 function report() {
   if (!cfg) return;
-  const w = st; wst = newWindow();
+  const w = wst; wst = newWindow();
   L('rx n=' + w.n + ' (' + Math.round(w.bytes * 8 / 1000) + ' kbit) net avg=' + (w.n ? Math.round(w.sum / w.n) : '-') +
     ' min=' + (w.n ? Math.round(w.min) : '-') + ' max=' + (w.n ? Math.round(w.max) : '-') + ' ms | max gap=' + Math.round(w.gapMax) +
     ' ms | buf=' + Math.round(lastBuf) + ' ms target=' + Math.round(target * 1000) + ' underruns=' + underruns + ' skips=' + skips +
@@ -170,10 +176,14 @@ function schedule(ab) {
     if (next !== 0) { target = Math.min(MAX_TARGET, target + 0.04); underruns++; }
     next = now + target;
   }
-  if (next - now > target + 0.25) { skips++; return; } // fell behind: skip audio to catch up
+  if (next - now > target + 0.4) { skips++; return; } // far behind: skip audio to catch up
   const src = ctx.createBufferSource();
-  src.buffer = ab; src.connect(ctx.destination); src.start(next);
-  next += ab.duration;
+  src.buffer = ab; src.connect(ctx.destination);
+  // Ahead of target: play a little faster (5%) to drain the extra buffer without clicks.
+  const rate = (next - now > target + 0.06) ? 1.05 : 1;
+  src.playbackRate.value = rate;
+  src.start(next);
+  next += ab.duration / rate;
   lastBuf = (next - now) * 1000;
   if (++shown % 50 === 0) {
     const buf = Math.round((next - now) * 1000), nt = netEma === null ? null : Math.round(netEma);

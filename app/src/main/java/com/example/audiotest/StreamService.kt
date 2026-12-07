@@ -210,7 +210,7 @@ class StreamService : Service() {
                             val sv = j.getLong("s")
                             val rtt = now - c
                             var used = false
-                            if (rtt <= bestRtt.get() + 20) {
+                            if (bestRtt.get() == Long.MAX_VALUE || rtt <= bestRtt.get() + 20) {
                                 if (rtt < bestRtt.get()) bestRtt.set(rtt)
                                 clockOffset.set(sv - (c + rtt / 2))
                                 used = true
