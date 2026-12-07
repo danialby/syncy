@@ -86,7 +86,7 @@ class MainActivity : Activity() {
         serverEdit = EditText(this).apply {
             hint = "Server, e.g. syncy.yourname.workers.dev"
             setSingleLine()
-            setText(getSharedPreferences("cfg", MODE_PRIVATE).getString("server", ""))
+            setText(getSharedPreferences("cfg", MODE_PRIVATE).getString("server", "") ?.ifBlank { null } ?: "https://syncy.themonst.workers.dev/")
         }
         root.addView(serverEdit, lp())
 
@@ -268,8 +268,9 @@ class MainActivity : Activity() {
     private fun startStream(code: Int, data: Intent) {
         val server = serverEdit.text.toString().trim().removeSuffix("/")
             .removePrefix("https://").removePrefix("http://")
-        val room = randomId(10)
-        val token = randomId(24)
+        val cfgPrefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        val room = cfgPrefs.getString("room", null) ?: randomId(10).also { cfgPrefs.edit().putString("room", it).apply() }
+        val token = cfgPrefs.getString("token", null) ?: randomId(24).also { cfgPrefs.edit().putString("token", it).apply() }
         val pkg = apps[spinner.selectedItemPosition].pkg
         startForegroundService(
             Intent(this, StreamService::class.java)
