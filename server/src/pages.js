@@ -39,9 +39,10 @@ button{font-size:22px;padding:18px 36px;border-radius:40px;border:0;background:#
 const room = location.pathname.split('/').pop();
 const st = document.getElementById('st');
 const btn = document.getElementById('go');
-let target = 0.10;        // seconds of buffer we aim for (grows if audio underruns)
-const MIN_TARGET = 0.06, MAX_TARGET = 0.6;
+let target = 0.16;        // seconds of buffer we aim for (grows if audio underruns)
+const MIN_TARGET = 0.10, MAX_TARGET = 0.6;
 let shown = 0;
+window.addEventListener && window.addEventListener('error', (e) => { try { L('JS ERROR ' + e.message); } catch (_) {} });
 const lgEl = document.getElementById('lg'), cpBtn = document.getElementById('cp');
 const logLines = [], t0 = performance.now();
 function L(m) {
@@ -119,8 +120,9 @@ function onControl(m) {
   else if (m.type === 'config') {
     cfg = m; resetDecoder();
     if (m.codec !== 'pcm') {
-      decoder = new AudioDecoder({ output: play, error: (e) => setStatus('Decoder error: ' + e.message) });
-      decoder.configure({ codec: m.codec, sampleRate: m.rate, numberOfChannels: m.channels });
+      decoder = new AudioDecoder({ output: play, error: (e) => { L('DECODER ERROR ' + e.message); setStatus('Decoder error: ' + e.message); } });
+      try { decoder.configure({ codec: m.codec, sampleRate: m.rate, numberOfChannels: m.channels }); L('decoder configured ' + m.codec); }
+      catch (e) { L('DECODER CONFIGURE FAILED ' + e.message); setStatus('Decoder not supported: ' + e.message); }
     }
     setStatus('Listening');
   }
@@ -176,14 +178,11 @@ function schedule(ab) {
     if (next !== 0) { target = Math.min(MAX_TARGET, target + 0.04); underruns++; }
     next = now + target;
   }
-  if (next - now > target + 0.4) { skips++; return; } // far behind: skip audio to catch up
+  if (next - now > target + 0.2) { skips++; return; } // too far ahead: drop this 20 ms frame to catch up
   const src = ctx.createBufferSource();
   src.buffer = ab; src.connect(ctx.destination);
-  // Ahead of target: play a little faster (5%) to drain the extra buffer without clicks.
-  const rate = (next - now > target + 0.06) ? 1.05 : 1;
-  src.playbackRate.value = rate;
   src.start(next);
-  next += ab.duration / rate;
+  next += ab.duration;
   lastBuf = (next - now) * 1000;
   if (++shown % 50 === 0) {
     const buf = Math.round((next - now) * 1000), nt = netEma === null ? null : Math.round(netEma);
