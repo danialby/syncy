@@ -14,7 +14,12 @@ import android.media.MediaPlayer
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
+import android.webkit.WebView
+import android.widget.EditText
+import java.security.SecureRandom
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
@@ -34,7 +39,18 @@ class MainActivity : Activity() {
     private lateinit var playBtn: Button
     private var player: MediaPlayer? = null
 
-    private var selfTest = false
+    private var mode = 0 // 0 = test recording, 1 = self-test, 2 = stream
+    private lateinit var serverEdit: EditText
+    private lateinit var streamStatus: TextView
+    private lateinit var linkText: TextView
+    private lateinit var qrView: WebView
+    private val ui = Handler(Looper.getMainLooper())
+    private val poll = object : Runnable {
+        override fun run() {
+            streamStatus.text = "Stream: " + StreamService.status
+            ui.postDelayed(this, 1000)
+        }
+    }
 
     private val reqPerm = 1
     private val reqCapture = 2
@@ -58,15 +74,14 @@ class MainActivity : Activity() {
         ).apply { topMargin = pad / 2 }
 
         root.addView(TextView(this).apply {
-            text = "A) SELF-TEST first: tap it. The app plays a beep and records itself. " +
-                "If this fails, the problem is the app/phone, not Spotify.\n\n" +
-                "B) Then start music in another app, pick it below and tap Record."
+            text = "STREAM: share one app's audio with someone via a QR code."
         }, lp())
-
-        root.addView(Button(this).apply {
-            text = "A) Self-test (beep)"
-            setOnClickListener { onRecordClicked(true) }
-        }, lp())
+        serverEdit = EditText(this).apply {
+            hint = "Server, e.g. syncy.yourname.workers.dev"
+            setSingleLine()
+            setText(getSharedPreferences("cfg", MODE_PRIVATE).getString("server", ""))
+        }
+        root.addView(serverEdit, lp())
 
         loadApps()
         spinner = Spinner(this)
@@ -76,8 +91,42 @@ class MainActivity : Activity() {
         root.addView(spinner, lp())
 
         root.addView(Button(this).apply {
+            text = "Start streaming"
+            setOnClickListener { onRecordClicked(2) }
+        }, lp())
+        root.addView(Button(this).apply {
+            text = "Stop streaming"
+            setOnClickListener {
+                startService(Intent(this@MainActivity, StreamService::class.java)
+                    .setAction(StreamService.ACTION_STOP))
+            }
+        }, lp())
+        streamStatus = TextView(this).apply { text = "Stream: Idle" }
+        root.addView(streamStatus, lp())
+        qrView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            visibility = android.view.View.GONE
+        }
+        root.addView(qrView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, (340 * resources.displayMetrics.density).toInt()
+        ).apply { topMargin = pad / 2 })
+        linkText = TextView(this).apply { setTextIsSelectable(true) }
+        root.addView(linkText, lp())
+
+        root.addView(TextView(this).apply {
+            text = "\n--- Capture test ---\nA) SELF-TEST: the app plays a beep and records itself.\n" +
+                "B) Start music in another app, pick it above and tap Record."
+        }, lp())
+
+        root.addView(Button(this).apply {
+            text = "A) Self-test (beep)"
+            setOnClickListener { onRecordClicked(1) }
+        }, lp())
+
+        root.addView(Button(this).apply {
             text = "B) Record 10 s from selected app"
-            setOnClickListener { onRecordClicked(false) }
+            setOnClickListener { onRecordClicked(0) }
         }, lp())
 
         playBtn = Button(this).apply {
@@ -102,9 +151,11 @@ class MainActivity : Activity() {
             registerReceiver(receiver, filter)
         }
         refresh()
+        ui.post(poll)
     }
 
     override fun onDestroy() {
+        ui.removeCallbacks(poll)
         unregisterReceiver(receiver)
         player?.release()
         super.onDestroy()
@@ -120,8 +171,16 @@ class MainActivity : Activity() {
         apps.addAll(found)
     }
 
-    private fun onRecordClicked(self: Boolean) {
-        selfTest = self
+    private fun onRecordClicked(m: Int) {
+        mode = m
+        if (m == 2) {
+            val sv = serverEdit.text.toString().trim()
+            if (sv.isEmpty()) {
+                streamStatus.text = "Stream: enter the server address first."
+                return
+            }
+            getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("server", sv).apply()
+        }
         val needed = ArrayList<String>()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.RECORD_AUDIO)
@@ -145,21 +204,53 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != reqCapture) return
         if (resultCode == RESULT_OK && data != null) {
-            val pkg = if (selfTest) packageName else apps[spinner.selectedItemPosition].pkg
+            if (mode == 2) {
+                startStream(resultCode, data)
+                return
+            }
+            val self = mode == 1
+            val pkg = if (self) packageName else apps[spinner.selectedItemPosition].pkg
             val i = Intent(this, CaptureService::class.java)
                 .putExtra("code", resultCode)
                 .putExtra("data", data)
                 .putExtra("pkg", pkg)
             startForegroundService(i)
-            if (selfTest) {
+            if (self) {
                 status.text = "Self-test: recording and playing a beep for 10 seconds..."
                 playTone(10)
             } else {
                 status.text = "Recording for 10 seconds... (keep the music playing)"
             }
         } else {
-            status.text = "Screen-capture permission was denied (resultCode=$resultCode)."
+            val msg = "Screen-capture permission was denied (resultCode=$resultCode)."
+            if (mode == 2) streamStatus.text = "Stream: $msg" else status.text = msg
         }
+    }
+
+    private fun randomId(len: Int): String {
+        val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+        val r = SecureRandom()
+        return String(CharArray(len) { chars[r.nextInt(chars.length)] })
+    }
+
+    private fun startStream(code: Int, data: Intent) {
+        val server = serverEdit.text.toString().trim().removeSuffix("/")
+            .removePrefix("https://").removePrefix("http://")
+        val room = randomId(10)
+        val token = randomId(24)
+        val pkg = apps[spinner.selectedItemPosition].pkg
+        startForegroundService(
+            Intent(this, StreamService::class.java)
+                .putExtra("code", code)
+                .putExtra("data", data)
+                .putExtra("pkg", pkg)
+                .putExtra("server", server)
+                .putExtra("room", room)
+                .putExtra("token", token)
+        )
+        qrView.visibility = android.view.View.VISIBLE
+        qrView.loadUrl("https://$server/qr/$room")
+        linkText.text = "Listener link: https://$server/l/$room"
     }
 
     private fun playTone(seconds: Int) {

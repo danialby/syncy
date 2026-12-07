@@ -1,0 +1,253 @@
+package com.example.audiotest
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString.Companion.toByteString
+import java.util.concurrent.TimeUnit
+
+/**
+ * Captures other apps' audio, encodes it as AAC-LC (ADTS frames) and
+ * sends it to the relay server over a WebSocket.
+ */
+class StreamService : Service() {
+
+    companion object {
+        const val ACTION_STOP = "com.example.audiotest.STOP_STREAM"
+        private const val CHANNEL_ID = "stream"
+        private const val RATE = 44100
+        private const val CHANNELS = 2
+
+        @Volatile var status: String = "Idle"
+        @Volatile var running: Boolean = false
+    }
+
+    @Volatile private var stopRequested = false
+    private var worker: Thread? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    @Suppress("DEPRECATION")
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent.action == ACTION_STOP) {
+            stopRequested = true
+            return START_NOT_STICKY
+        }
+        if (running) return START_NOT_STICKY
+
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Streaming", NotificationManager.IMPORTANCE_LOW)
+        )
+        val stopIntent = android.app.PendingIntent.getService(
+            this, 0,
+            Intent(this, StreamService::class.java).setAction(ACTION_STOP),
+            android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification: Notification = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("Sharing app audio")
+            .setContentText("Tap Stop to end")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .addAction(Notification.Action.Builder(null, "Stop", stopIntent).build())
+            .build()
+        startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+        val code = intent.getIntExtra("code", 0)
+        val data = intent.getParcelableExtra<Intent>("data")
+        val pkg = intent.getStringExtra("pkg")
+        val server = intent.getStringExtra("server") ?: ""
+        val room = intent.getStringExtra("room") ?: ""
+        val token = intent.getStringExtra("token") ?: ""
+
+        running = true
+        stopRequested = false
+        status = "Starting..."
+        worker = Thread { runStream(code, data, pkg, server, room, token) }.also { it.start() }
+        return START_NOT_STICKY
+    }
+
+    private fun runStream(code: Int, data: Intent?, pkg: String?, server: String, room: String, token: String) {
+        var mp: MediaProjection? = null
+        var rec: AudioRecord? = null
+        var codec: MediaCodec? = null
+        var ws: WebSocket? = null
+        val client = OkHttpClient.Builder()
+            .pingInterval(20, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+        try {
+            val uid = if (pkg != null) packageManager.getApplicationInfo(pkg, 0).uid else -1
+            val mpm = getSystemService(MediaProjectionManager::class.java)
+            mp = mpm.getMediaProjection(code, data!!)
+            mp.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() { stopRequested = true }
+            }, Handler(Looper.getMainLooper()))
+
+            val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+            if (uid >= 0) cfg.addMatchingUid(uid)
+
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            val frameBytes = 1024 * CHANNELS * 2 // one AAC frame of PCM
+            val minBuf = AudioRecord.getMinBufferSize(
+                RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT
+            )
+            rec = AudioRecord.Builder()
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(maxOf(minBuf, frameBytes * 4))
+                .setAudioPlaybackCaptureConfig(cfg.build())
+                .build()
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                throw IllegalStateException("AudioRecord not initialized")
+            }
+
+            val mf = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, CHANNELS).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, frameBytes * 4)
+            }
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            codec.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+
+            // Connect to the relay.
+            val base = server.trim().removeSuffix("/")
+                .replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
+            val wsUrl = (if (base.startsWith("ws")) base else "wss://$base") +
+                "/ws/$room?role=host&token=$token"
+            val connected = java.util.concurrent.atomic.AtomicBoolean(false)
+            val wsError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val socket = client.newWebSocket(Request.Builder().url(wsUrl).build(), object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(
+                        """{"type":"config","codec":"mp4a.40.2","rate":$RATE,"channels":$CHANNELS}"""
+                    )
+                    connected.set(true)
+                }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    wsError.set("Server connection failed: ${t.message} ${response?.code ?: ""}")
+                    stopRequested = true
+                }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    wsError.set("Server closed the connection ($code $reason)")
+                    stopRequested = true
+                }
+            })
+            ws = socket
+
+            rec.startRecording()
+            val pcm = ByteArray(frameBytes)
+            val info = MediaCodec.BufferInfo()
+            var sent = 0L
+            var dropped = 0L
+            status = "Connecting to server..."
+
+            while (!stopRequested) {
+                var got = 0
+                while (got < frameBytes && !stopRequested) {
+                    val n = rec.read(pcm, got, frameBytes - got)
+                    if (n < 0) throw IllegalStateException("AudioRecord read error $n")
+                    got += n
+                }
+                if (stopRequested) break
+
+                val inIdx = codec.dequeueInputBuffer(20_000)
+                if (inIdx >= 0) {
+                    val ib = codec.getInputBuffer(inIdx)!!
+                    ib.clear()
+                    ib.put(pcm, 0, got)
+                    codec.queueInputBuffer(inIdx, 0, got, System.nanoTime() / 1000, 0)
+                }
+
+                while (true) {
+                    val outIdx = codec.dequeueOutputBuffer(info, 0)
+                    if (outIdx < 0) break
+                    if (info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        val ob = codec.getOutputBuffer(outIdx)!!
+                        ob.position(info.offset)
+                        ob.limit(info.offset + info.size)
+                        val frame = ByteArray(info.size + 7)
+                        addAdtsHeader(frame, info.size + 7)
+                        ob.get(frame, 7, info.size)
+                        if (connected.get()) {
+                            if (socket.queueSize() > 512 * 1024) {
+                                dropped++ // network too slow: drop instead of growing latency
+                            } else {
+                                socket.send(frame.toByteString())
+                                sent++
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                }
+                status = when {
+                    !connected.get() -> "Connecting to server..."
+                    else -> "Streaming (frames sent: $sent, dropped: $dropped)"
+                }
+            }
+            status = wsError.get() ?: "Stopped"
+        } catch (t: Throwable) {
+            status = "ERROR: " + t.javaClass.simpleName + ": " + (t.message ?: "")
+        } finally {
+            try { ws?.close(1000, "bye") } catch (_: Throwable) {}
+            try { rec?.stop() } catch (_: Throwable) {}
+            try { rec?.release() } catch (_: Throwable) {}
+            try { codec?.stop() } catch (_: Throwable) {}
+            try { codec?.release() } catch (_: Throwable) {}
+            try { mp?.stop() } catch (_: Throwable) {}
+            client.dispatcher.executorService.shutdown()
+            running = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    /** AAC-LC, 44.1 kHz, stereo ADTS header. */
+    private fun addAdtsHeader(out: ByteArray, len: Int) {
+        val profile = 2        // AAC LC
+        val freqIdx = 4        // 44100 Hz
+        val chan = 2
+        out[0] = 0xFF.toByte()
+        out[1] = 0xF1.toByte()
+        out[2] = (((profile - 1) shl 6) + (freqIdx shl 2) + (chan shr 2)).toByte()
+        out[3] = (((chan and 3) shl 6) + (len shr 11)).toByte()
+        out[4] = ((len and 0x7FF) shr 3).toByte()
+        out[5] = (((len and 7) shl 5) + 0x1F).toByte()
+        out[6] = 0xFC.toByte()
+    }
+
+    override fun onDestroy() {
+        stopRequested = true
+        super.onDestroy()
+    }
+}
