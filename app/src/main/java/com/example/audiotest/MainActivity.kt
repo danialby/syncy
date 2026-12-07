@@ -41,7 +41,8 @@ class MainActivity : Activity() {
 
     private var mode = 0 // 0 = test recording, 1 = self-test, 2 = stream
     private lateinit var serverEdit: EditText
-    private lateinit var opusBox: android.widget.CheckBox
+    private lateinit var modeSpinner: Spinner
+    private val modes = listOf("opus" to "Opus (WebSocket) - low latency", "aac" to "AAC (WebSocket)", "pcm" to "PCM raw (WebSocket) - no codec, high bandwidth")
     private lateinit var streamStatus: TextView
     private lateinit var linkText: TextView
     private lateinit var qrView: WebView
@@ -91,11 +92,11 @@ class MainActivity : Activity() {
         )
         root.addView(spinner, lp())
 
-        opusBox = android.widget.CheckBox(this).apply {
-            text = "Low latency (Opus). Untick if there is no sound."
-            isChecked = true
-        }
-        root.addView(opusBox, lp())
+        modeSpinner = Spinner(this)
+        modeSpinner.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item, modes.map { it.second }
+        )
+        root.addView(modeSpinner, lp())
         root.addView(Button(this).apply {
             text = "Start streaming"
             setOnClickListener { onRecordClicked(2) }
@@ -253,7 +254,7 @@ class MainActivity : Activity() {
                 .putExtra("server", server)
                 .putExtra("room", room)
                 .putExtra("token", token)
-                .putExtra("opus", opusBox.isChecked)
+                .putExtra("mode", modes[modeSpinner.selectedItemPosition].first)
         )
         qrView.visibility = android.view.View.VISIBLE
         qrView.loadUrl("https://$server/qr/$room")

@@ -82,16 +82,16 @@ class StreamService : Service() {
         val server = intent.getStringExtra("server") ?: ""
         val room = intent.getStringExtra("room") ?: ""
         val token = intent.getStringExtra("token") ?: ""
-        val wantOpus = intent.getBooleanExtra("opus", true)
+        val mode = intent.getStringExtra("mode") ?: "opus"
 
         running = true
         stopRequested = false
         status = "Starting..."
-        worker = Thread { runStream(code, data, pkg, server, room, token, wantOpus) }.also { it.start() }
+        worker = Thread { runStream(code, data, pkg, server, room, token, mode) }.also { it.start() }
         return START_NOT_STICKY
     }
 
-    private fun runStream(code: Int, data: Intent?, pkg: String?, server: String, room: String, token: String, wantOpus: Boolean) {
+    private fun runStream(code: Int, data: Intent?, pkg: String?, server: String, room: String, token: String, mode: String) {
         var mp: MediaProjection? = null
         var rec: AudioRecord? = null
         var codec: MediaCodec? = null
@@ -114,11 +114,14 @@ class StreamService : Service() {
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             if (uid >= 0) cfg.addMatchingUid(uid)
 
-            // Prefer Opus (20 ms frames, lower latency); fall back to AAC-LC.
+            // Modes: "opus" (20 ms frames), "aac" (AAC-LC), "pcm" (raw 16-bit, 10 ms frames).
             var opus = false
             var rate = 44100
             var frameSamples = 1024
-            if (wantOpus && Build.VERSION.SDK_INT >= 30) {
+            if (mode == "pcm") {
+                rate = 48000
+                frameSamples = 480
+            } else if (mode == "opus" && Build.VERSION.SDK_INT >= 30) {
                 try {
                     val of = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, 48000, CHANNELS).apply {
                         setInteger(MediaFormat.KEY_BIT_RATE, 96_000)
@@ -135,8 +138,9 @@ class StreamService : Service() {
                     codec = null
                 }
             }
+            val pcmMode = mode == "pcm"
             val frameBytes = frameSamples * CHANNELS * 2
-            if (codec == null) {
+            if (!pcmMode && codec == null) {
                 val mf = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, CHANNELS).apply {
                     setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                     setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
@@ -147,8 +151,8 @@ class StreamService : Service() {
                 c.start()
                 codec = c
             }
-            val enc = codec!!
-            val codecName = if (opus) "Opus" else "AAC"
+            val enc = codec
+            val codecName = if (pcmMode) "PCM" else if (opus) "Opus" else "AAC"
 
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -175,13 +179,30 @@ class StreamService : Service() {
                 "/ws/$room?role=host&token=$token"
             val connected = java.util.concurrent.atomic.AtomicBoolean(false)
             val wsError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val clockOffset = java.util.concurrent.atomic.AtomicLong(0) // serverTime - localTime
+            val bestRtt = java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE)
             val socket = client.newWebSocket(Request.Builder().url(wsUrl).build(), object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    val codecStr = if (opus) "opus" else "mp4a.40.2"
+                    val codecStr = if (pcmMode) "pcm" else if (opus) "opus" else "mp4a.40.2"
                     webSocket.send(
                         """{"type":"config","codec":"$codecStr","rate":$rate,"channels":$CHANNELS,"frame":$frameSamples}"""
                     )
                     connected.set(true)
+                }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    try {
+                        val j = org.json.JSONObject(text)
+                        if (j.optString("type") == "pong") {
+                            val now = System.currentTimeMillis()
+                            val c = j.getLong("c")
+                            val sv = j.getLong("s")
+                            val rtt = now - c
+                            if (rtt <= bestRtt.get() + 20) {
+                                if (rtt < bestRtt.get()) bestRtt.set(rtt)
+                                clockOffset.set(sv - (c + rtt / 2))
+                            }
+                        }
+                    } catch (_: Throwable) {}
                 }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     wsError.set("Server connection failed: ${t.message} ${response?.code ?: ""}")
@@ -199,7 +220,18 @@ class StreamService : Service() {
             val info = MediaCodec.BufferInfo()
             var sent = 0L
             var dropped = 0L
+            var lastPing = 0L
             status = "Connecting to server..."
+
+            fun sendFrame(ts: Long, payload: ByteArray, off: Int, len: Int) {
+                if (!connected.get()) return
+                if (socket.queueSize() > 512 * 1024) { dropped++; return }
+                val out = ByteArray(8 + len)
+                for (i in 0 until 8) out[i] = (ts shr (56 - 8 * i)).toByte()
+                System.arraycopy(payload, off, out, 8, len)
+                socket.send(out.toByteString())
+                sent++
+            }
 
             while (!stopRequested) {
                 var got = 0
@@ -209,41 +241,42 @@ class StreamService : Service() {
                     got += n
                 }
                 if (stopRequested) break
-
-                val inIdx = enc.dequeueInputBuffer(20_000)
-                if (inIdx >= 0) {
-                    val ib = enc.getInputBuffer(inIdx)!!
-                    ib.clear()
-                    ib.put(pcm, 0, got)
-                    enc.queueInputBuffer(inIdx, 0, got, System.nanoTime() / 1000, 0)
+                val nowLocal = System.currentTimeMillis()
+                val ts = nowLocal + clockOffset.get()
+                if (connected.get() && nowLocal - lastPing > 2000) {
+                    lastPing = nowLocal
+                    socket.send("""{"type":"ping","c":$nowLocal}""")
                 }
 
-                while (true) {
-                    val outIdx = enc.dequeueOutputBuffer(info, 0)
-                    if (outIdx < 0) break
-                    if (info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        val ob = enc.getOutputBuffer(outIdx)!!
-                        ob.position(info.offset)
-                        ob.limit(info.offset + info.size)
-                        val hdr = if (opus) 0 else 7
-                        val frame = ByteArray(info.size + hdr)
-                        if (!opus) addAdtsHeader(frame, info.size + 7)
-                        ob.get(frame, hdr, info.size)
-                        if (connected.get()) {
-                            if (socket.queueSize() > 512 * 1024) {
-                                dropped++ // network too slow: drop instead of growing latency
-                            } else {
-                                socket.send(frame.toByteString())
-                                sent++
-                            }
-                        }
+                if (enc == null) {
+                    sendFrame(ts, pcm, 0, got)
+                } else {
+                    val inIdx = enc.dequeueInputBuffer(20_000)
+                    if (inIdx >= 0) {
+                        val ib = enc.getInputBuffer(inIdx)!!
+                        ib.clear()
+                        ib.put(pcm, 0, got)
+                        enc.queueInputBuffer(inIdx, 0, got, System.nanoTime() / 1000, 0)
                     }
-                    enc.releaseOutputBuffer(outIdx, false)
+                    while (true) {
+                        val outIdx = enc.dequeueOutputBuffer(info, 0)
+                        if (outIdx < 0) break
+                        if (info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            val ob = enc.getOutputBuffer(outIdx)!!
+                            ob.position(info.offset)
+                            ob.limit(info.offset + info.size)
+                            val hdr = if (opus) 0 else 7
+                            val frame = ByteArray(info.size + hdr)
+                            if (!opus) addAdtsHeader(frame, info.size + 7)
+                            ob.get(frame, hdr, info.size)
+                            sendFrame(ts, frame, 0, frame.size)
+                        }
+                        enc.releaseOutputBuffer(outIdx, false)
+                    }
                 }
-                status = when {
-                    !connected.get() -> "Connecting to server..."
-                    else -> "Streaming $codecName (frames sent: $sent, dropped: $dropped)"
-                }
+                status = if (!connected.get()) "Connecting to server..."
+                else "Streaming $codecName (frames sent: $sent, dropped: $dropped, server RTT: " +
+                    (if (bestRtt.get() == Long.MAX_VALUE) "?" else "${bestRtt.get()} ms") + ")"
             }
             status = wsError.get() ?: "Stopped"
         } catch (t: Throwable) {

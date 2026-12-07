@@ -24,6 +24,19 @@ export default {
   },
 };
 
+// Clock-sync helper: answers {"type":"ping","c":clientMs} with the server time.
+function replyPong(ws, text) {
+  if (text.length > 100 || text.indexOf('"ping"') < 0) return false;
+  try {
+    const m = JSON.parse(text);
+    if (m.type !== "ping") return false;
+    ws.send(JSON.stringify({ type: "pong", c: m.c, s: Date.now() }));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 /**
  * One Durable Object per room. The host (token-protected) sends a JSON config
  * text message followed by binary audio frames; every frame is relayed to all
@@ -68,7 +81,10 @@ export class Room {
       this.host = server;
       this.broadcast(JSON.stringify({ type: "live" }));
       server.addEventListener("message", (ev) => {
-        if (typeof ev.data === "string") this.config = ev.data;
+        if (typeof ev.data === "string") {
+          if (replyPong(server, ev.data)) return;
+          this.config = ev.data;
+        }
         this.broadcast(ev.data);
       });
       const end = () => {
@@ -84,6 +100,9 @@ export class Room {
       this.listeners.add(server);
       server.send(JSON.stringify({ type: this.host ? "live" : "waiting" }));
       if (this.config) server.send(this.config);
+      server.addEventListener("message", (ev) => {
+        if (typeof ev.data === "string") replyPong(server, ev.data); // listeners may only ping
+      });
       const rm = () => this.listeners.delete(server);
       server.addEventListener("close", rm);
       server.addEventListener("error", rm);
